@@ -389,6 +389,20 @@ CREATE TABLE IF NOT EXISTS climate_daily (
 -- Labs' satellite estimates. feature_id 0 means the whole farm as Cibo has it
 -- registered; otherwise it is the paddock. A re-import of the same report
 -- updates the same rows, so reports overlapping in time never double up.
+-- Updates sent to the owners of agisted cattle (copied into an email by hand):
+-- what was sent, and the newest mob record it covered, so the next update
+-- starts after it.
+CREATE TABLE IF NOT EXISTS owner_reports (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  mob_id      INTEGER NOT NULL,
+  owner       TEXT    NOT NULL,
+  last_event  INTEGER NOT NULL,
+  report      TEXT    NOT NULL,   -- the figures sent, as JSON
+  username    TEXT,
+  sent_at     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_owner_reports_mob ON owner_reports(mob_id, sent_at);
+
 CREATE TABLE IF NOT EXISTS pasture_obs (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   feature_id  INTEGER NOT NULL DEFAULT 0,

@@ -22,6 +22,7 @@ import { feedCheckApi } from "./api/feedcheck-routes.js";
 import { cameraApi } from "./api/camera-routes.js";
 import { startCameraShots } from "./cameras/cameras.js";
 import { ciboApi, ciboTiles, startCiboApiSync } from "./pasture/cibo-api.js";
+import { ownerApi } from "./api/owner-routes.js";
 import { attachUser, needsSetup, requireAuth } from "./auth/middleware.js";
 import { accessConfigured, initAccess, requireAccess } from "./auth/cloudflare.js";
 import { startRateLimitSweeper } from "./auth/ratelimit.js";
@@ -91,6 +92,7 @@ app.use("/api", plantingApi);
 app.use("/api", feedCheckApi);
 app.use("/api", cameraApi);
 app.use("/api", requireAuth, ciboApi);
+app.use("/api", ownerApi);
 
 app.use("/tiles/cibo", requireAuth, ciboTiles);
 app.use("/tiles", requireAuth, tiles);

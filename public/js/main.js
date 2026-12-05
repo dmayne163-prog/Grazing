@@ -9,6 +9,7 @@ import { openGateFinder } from "./gatefinder.js";
 import { openTidy } from "./tidy.js";
 import { loadOptiweigh } from "./optiweighui.js";
 import { openRuminati } from "./ruminati.js";
+import { openOwnerUpdates } from "./ownerreports.js";
 import { openRegister } from "./register.js";
 import { openMovements } from "./movements.js";
 import { conditionText, loadText } from "./capacity.js";
@@ -705,6 +706,10 @@ function toolsHtml() {
       </div>
     ` : ""}
 
+    <h3>Owner updates</h3>
+    <p class="muted small">For the owners of agisted cattle: what's changed with their mobs since the last update, ready to copy into an email or save as a PDF.</p>
+    <div class="btns"><button class="btn" id="openOwnerUpdates">Owner updates…</button></div>
+
     <h3>NLIS check</h3>
     <p class="muted small">Where the NLIS record for the PIC and the app disagree: tags NLIS still holds here that the app has as gone, tags it holds that the app doesn't know, and animals on hand that NLIS says left.</p>
     <div class="btns"><button class="btn" id="openNlis">NLIS check…</button></div>
@@ -846,6 +851,8 @@ function bindOverview() {
   if (us) us.onclick = () => openUsers(ctx);
   const nl = $("#openNlis", body);
   if (nl) nl.onclick = () => openNlisCheck(ctx);
+  const ou = $("#openOwnerUpdates", body);
+  if (ou) ou.onclick = () => openOwnerUpdates(ctx);
   const ru = $("#openRuminati", body);
   if (ru) ru.onclick = () => openRuminati(ctx);
   const td = $("#openTidy", body);

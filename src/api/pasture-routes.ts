@@ -54,7 +54,7 @@ pastureApi.get("/pasture/latest", (_req, res) => {
  * paddocks or the residual.
  */
 let outlookCache: { key: string; value: Promise<Outlook | null> } | null = null;
-function outlook(): Promise<Outlook | null> {
+export function outlook(): Promise<Outlook | null> {
   const k = db.prepare(`
     SELECT (SELECT MAX(updated_at) FROM pasture_obs WHERE source != '${SAT}') || '|' ||
            (SELECT COUNT(*) || ':' || IFNULL(MAX(id), 0) FROM mob_events) || '|' ||
