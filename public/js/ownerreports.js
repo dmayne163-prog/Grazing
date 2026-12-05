@@ -16,6 +16,8 @@ const longDay = (d) => new Date(`${d}T00:00:00`).toLocaleDateString("en-AU", { w
 const when = (t) => new Date(t).toLocaleDateString("en-AU", { day: "numeric", month: "short", year: "numeric" });
 const n0 = (v) => Math.round(v).toLocaleString("en-AU");
 const roundTo = (v, step) => Math.round(v / step) * step;
+/** Weights older than this many days aren't put in an update. */
+const WEIGHT_DAYS = 60;
 
 export async function openOwnerUpdates(ctx) {
   const d = ctx.dialog;
@@ -25,39 +27,62 @@ export async function openOwnerUpdates(ctx) {
   try { r = await get("/api/owner-updates"); }
   catch (e) { d.querySelector(".body").innerHTML = `<div class="note err">${escapeHtml(e.message)}</div>`; return; }
 
-  const owners = [...new Set(r.mobs.map((m) => m.owner))];
+  const owners = [...new Set(r.groups.map((g) => g.owner))];
   d.innerHTML = `
     <div class="dlg wide">
       <header><h2>Owner updates</h2></header>
       <div class="body">
-        <p class="small">Agisted cattle on hand, by owner, with what has changed since each mob's last update. Open one to copy it into an email or save it as a PDF, then mark it as sent.</p>
-        ${!r.mobs.length ? '<p class="muted">No agisted cattle on hand.</p>' : owners.map((o) => `
+        <p class="small">Agisted cattle on hand, by owner. An owner's mobs in the same paddock share one update. Each shows what has changed since its last update: open it to copy into an email or save as a PDF, then mark it as sent.</p>
+        ${!r.groups.length ? '<p class="muted">No agisted cattle on hand.</p>' : owners.map((o) => `
           <h3>${escapeHtml(o)}</h3>
-          ${r.mobs.filter((m) => m.owner === o).map((m) => `
+          ${r.groups.filter((g) => g.owner === o).map((g) => {
+            const changes = mergeChanges(g.mobs);
+            const sent = g.mobs.map((m) => m.last_sent);
+            const lastSent = sent.some((x) => x === null) ? null : Math.min(...sent);
+            return `
             <div class="ownmob">
-              <div><b>${escapeHtml(m.mob)}</b> <span class="muted">· ${m.head} hd · ${escapeHtml(m.paddocks.join(" + ") || "no paddock")}</span>
-                <button class="btn${m.changes.length ? " primary" : ""}" data-open="${m.mob_id}">Open update</button></div>
-              ${m.changes.length
-                ? `<ul class="small ownchanges">${m.changes.map((c) => `<li>${day(c.date)}: ${escapeHtml(c.text)}</li>`).join("")}</ul>`
-                : `<p class="muted tiny">No changes${m.last_sent ? ` since the update sent ${when(m.last_sent)}` : " in the last 60 days"}.</p>`}
-              ${m.changes.length ? `<p class="muted tiny">${m.last_sent ? `Changes since the update sent ${when(m.last_sent)}.` : "Never sent: changes in the last 60 days."}</p>` : ""}
-            </div>`).join("")}`).join("")}
+              <div><b>${escapeHtml(g.paddocks.join(" + ") || "No paddock")}</b>
+                <button class="btn${changes.length ? " primary" : ""}" data-open="${g.mobs.map((m) => m.mob_id).join(",")}">Open update</button></div>
+              <div class="small">${g.mobs.map((m) => `${escapeHtml(m.mob)} <span class="muted">· ${m.head} hd</span>`).join("<br>")}</div>
+              ${changes.length
+                ? `<ul class="small ownchanges">${changes.map((c) => `<li>${day(c.date)}: ${escapeHtml(c.text)}</li>`).join("")}</ul>
+                   <p class="muted tiny">${lastSent ? `Changes since the update sent ${when(lastSent)}.` : "Not all sent before: changes in the last 60 days."}</p>`
+                : `<p class="muted tiny">No changes${lastSent ? ` since the update sent ${when(lastSent)}` : " in the last 60 days"}.</p>`}
+            </div>`;
+          }).join("")}`).join("")}
         ${r.sent.length ? `<details class="gap-top"><summary class="small">Updates sent</summary>
-          <table class="list small"><tbody>${r.sent.map((s) => `<tr><td>${when(s.sent_at)}</td><td>${escapeHtml(s.owner)}</td><td>${escapeHtml(s.mob)}</td><td class="muted">${escapeHtml(s.username || "")}</td></tr>`).join("")}</tbody></table></details>` : ""}
+          <table class="list small"><tbody>${r.sent.map((s) => `<tr><td>${when(s.sent_at)}</td><td>${escapeHtml(s.owner)}</td><td>${escapeHtml(s.mobs)}</td><td class="muted">${escapeHtml(s.username || "")}</td></tr>`).join("")}</tbody></table></details>` : ""}
       </div>
       <footer class="btns"><button class="btn" id="ouClose">Close</button></footer>
     </div>`;
-  d.querySelectorAll("[data-open]").forEach((b) => { b.onclick = () => openReport(ctx, Number(b.dataset.open)); });
+  d.querySelectorAll("[data-open]").forEach((b) => { b.onclick = () => openReport(ctx, b.dataset.open); });
   d.querySelector("#ouClose").onclick = () => d.close();
+}
+
+/**
+ * The changes of several mobs as one list: the same change on the same day
+ * (they moved together) once, otherwise named for the mob it happened to.
+ */
+function mergeChanges(mobs) {
+  const by = new Map();
+  for (const m of mobs) for (const c of m.changes) {
+    const k = `${c.date}|${c.text}`;
+    if (!by.has(k)) by.set(k, { ...c, mobs: [] });
+    by.get(k).mobs.push(m.mob);
+  }
+  return [...by.values()].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0)).map((c) => ({
+    date: c.date,
+    text: mobs.length > 1 && c.mobs.length < mobs.length ? `${c.text} (${c.mobs.join(", ")})` : c.text,
+  }));
 }
 
 /* --------------------------------- one update --------------------------------- */
 
-async function openReport(ctx, mobId) {
+async function openReport(ctx, mobIds) {
   const d = ctx.dialog;
   d.innerHTML = '<div class="dlg wide"><div class="body"><p class="muted">Working out the figures…</p></div></div>';
   let r;
-  try { r = await get(`/api/owner-updates/${mobId}`); }
+  try { r = await get(`/api/owner-updates/report?mobs=${encodeURIComponent(mobIds)}`); }
   catch (e) { d.querySelector(".body").innerHTML = `<div class="note err">${escapeHtml(e.message)}</div>`; return; }
   const property = ctx.state.meta?.propertyName || "";
   const signoff = localGet("ownerSignoff") || `Regards,\nDavid\n${property}`;
@@ -99,7 +124,7 @@ async function openReport(ctx, mobId) {
   };
   d.querySelector("#ouSent")?.addEventListener("click", async () => {
     try {
-      await send("POST", `/api/owner-updates/${mobId}/sent`, {});
+      await send("POST", "/api/owner-updates/sent", { mobs: r.mobs.map((m) => m.mob_id) });
       ctx.toast(`Marked as sent to ${r.owner}`);
       openOwnerUpdates(ctx);
     } catch (e) { ctx.toast(e.message, { error: true }); }
@@ -108,9 +133,10 @@ async function openReport(ctx, mobId) {
 
 function subject(r, property) {
   const where = r.paddock?.names.join(" + ");
+  const who = r.mobs.length === 1 ? `${r.mobs[0].mob} ` : "";
   return r.move && where
-    ? `Your cattle at ${property}: ${r.mob} moved to ${where} on ${day(r.move.date)}`
-    : `Your cattle at ${property}: update on ${r.mob}`;
+    ? `Your cattle at ${property}: ${who}moved to ${where} on ${day(r.move.date)}`
+    : `Your cattle at ${property}: update${where ? ` from ${where}` : ""}`;
 }
 
 /* ------------------------------ the email itself ------------------------------ */
@@ -139,21 +165,26 @@ function mailNode(r, { note, signoff }) {
   if (note?.trim()) parts.push(`<p data-s="p">${escapeHtml(note.trim()).replace(/\n/g, "<br>")}</p>`);
   parts.push(`<p data-s="p">Here's an update on your cattle on agistment${r.made_on ? `, as at ${escapeHtml(longDay(r.made_on))}` : ""}.</p>`);
 
+  const many = r.mobs.length > 1;
+  const mobRows = many
+    ? [["Mobs", r.mobs.map((m) => `${escapeHtml(m.mob)}: ${n0(m.head)} head`).join("<br>")], ["Head", `${n0(r.head)} in all`]]
+    : [["Mob", escapeHtml(r.mobs[0].mob)], ["Head", n0(r.head)]];
   if (r.move) {
     parts.push(head("The move"));
     parts.push(rows([
-      ["Mob", escapeHtml(r.mob)],
-      ["Head", n0(r.head)],
+      ...mobRows,
       ["Moved", escapeHtml(longDay(r.move.date))],
       ["From", escapeHtml(r.move.from.join(" + "))],
       ["To", b(escapeHtml(r.move.to.join(" + "))) + (p ? ` (${n0(p.area_ha)} ha)` : "")],
     ]));
   } else {
     parts.push(head("Your cattle"));
-    parts.push(rows([["Mob", escapeHtml(r.mob)], ["Head", n0(r.head)], ["Paddock", p ? `${b(escapeHtml(p.names.join(" + ")))} (${n0(p.area_ha)} ha)` : "—"]]));
+    parts.push(rows([...mobRows, ["Paddock", p ? `${b(escapeHtml(p.names.join(" + ")))} (${n0(p.area_ha)} ha)` : "—"]]));
   }
 
-  const other = r.changes.filter((c) => !/^Moved from|^In /.test(c.text));
+  // The move shown above isn't repeated; anything else that happened is listed.
+  const moveText = r.move ? `Moved from ${r.move.from.join(" + ")} to ${r.move.to.join(" + ")}` : null;
+  const other = mergeChanges(r.mobs).filter((c) => !(r.move && c.date === r.move.date && c.text === moveText));
   if (other.length) {
     parts.push(head(r.last_sent ? "Also since our last update" : "Also lately"));
     parts.push(`<ul data-s="ul">${other.map((c) => `<li>${escapeHtml(day(c.date))}: ${escapeHtml(c.text)}</li>`).join("")}</ul>`);
@@ -185,14 +216,25 @@ function mailNode(r, { note, signoff }) {
     parts.push(rows([["Rain, last 30 days", `${b(`${n0(r.rain.last30)} mm`)}${vs}`]]));
   }
 
-  if (r.weights) {
-    const w = r.weights;
+  // Weights more than two months old say little about how they're doing now: left out.
+  const fresh = new Date(`${r.made_on}T00:00:00`);
+  fresh.setDate(fresh.getDate() - WEIGHT_DAYS);
+  const weighed = r.mobs.filter((m) => m.weights && new Date(`${m.weights.date}T00:00:00`) >= fresh);
+  if (weighed.length === 1 && !many) {
+    const w = weighed[0].weights;
     parts.push(head("Weights"));
     parts.push(rows([
       ["Last weighed", `${escapeHtml(day(w.date))}${w.optiweigh ? ", on the Optiweigh" : ""}`],
       ["Average weight", b(`${n0(w.kg)} kg`)],
-      w.adg !== null ? ["Gaining", b(`${w.adg.toFixed(2)} kg a day`)] : null,
+      w.adg !== null ? [w.adg < 0 ? "Losing" : "Gaining", b(`${Math.abs(w.adg).toFixed(2)} kg a day`)] : null,
     ]));
+  } else if (weighed.length) {
+    // One row per mob: its average, gain, and when and how it was weighed.
+    parts.push(head("Weights"));
+    parts.push(rows(weighed.map((m) => {
+      const w = m.weights;
+      return [escapeHtml(m.mob), `${b(`${n0(w.kg)} kg`)} average${w.adg !== null ? `, ${w.adg < 0 ? "losing" : "gaining"} ${b(`${Math.abs(w.adg).toFixed(2)} kg a day`)}` : ""} <span>(${escapeHtml(day(w.date))}${w.optiweigh ? ", Optiweigh" : ""})</span>`];
+    })));
   }
 
   const f = p?.feed;

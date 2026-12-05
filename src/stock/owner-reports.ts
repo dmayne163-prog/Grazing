@@ -67,24 +67,42 @@ export interface PendingMob {
   changes: Change[]; last_sent: number | null;
 }
 
-/** Every agisted mob on hand, with what has changed since its last update was sent. */
-export function ownerUpdates(): { mobs: PendingMob[]; sent: Array<{ id: number; mob: string; owner: string; sent_at: number; username: string | null }> } {
+/** One owner's mobs that are in the same paddock(s): they get one update between them. */
+export interface UpdateGroup { key: string; owner: string; paddocks: string[]; mobs: PendingMob[] }
+
+const NEVER_SENT_DAYS = 60;
+
+/** Every agisted mob on hand, grouped by owner and paddock, with what has changed since its last update was sent. */
+export function ownerUpdates(): { groups: UpdateGroup[]; sent: Array<{ sent_at: number; owner: string; mobs: string; username: string | null }> } {
   const pad = names();
-  const mobs = mobViews().filter((v) => v.mob.owner && v.state.head > 0).map((v) => {
+  const from = shiftDays(today(), -NEVER_SENT_DAYS);
+  const groups = new Map<string, UpdateGroup>();
+  for (const v of mobViews().filter((x) => x.mob.owner && x.state.head > 0)) {
     const s = lastSent(v.mob.id);
     const events = mobEvents(v.mob.id);
-    // Never sent: what's happened in the last 60 days, so the first update has something to say.
-    const from = shiftDays(today(), -60);
+    // Never sent: what's happened lately, so the first update has something to say.
     const changes = s ? changesAfter(events, s.last_event) : changesAfter(events, 0).filter((c) => c.date >= from);
-    return {
+    const ids = [...v.state.paddock_ids].sort((a, b) => a - b);
+    const key = `${v.mob.owner}|${ids.length ? ids.join(",") : `mob${v.mob.id}`}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = { key, owner: v.mob.owner!, paddocks: ids.map((id) => pad.get(id)?.name ?? `#${id}`), mobs: [] };
+      groups.set(key, g);
+    }
+    g.mobs.push({
       mob_id: v.mob.id, mob: v.mob.name, owner: v.mob.owner!, head: v.state.head,
-      paddocks: v.state.paddock_ids.map((id) => pad.get(id)?.name ?? `#${id}`),
-      changes, last_sent: s?.sent_at ?? null,
-    };
-  }).sort((a, b) => a.owner.localeCompare(b.owner) || a.mob.localeCompare(b.mob));
-  const sent = db.prepare(`SELECT r.id, m.name AS mob, r.owner, r.sent_at, r.username FROM owner_reports r JOIN mobs m ON m.id = r.mob_id ORDER BY r.sent_at DESC LIMIT 30`).all() as
-    Array<{ id: number; mob: string; owner: string; sent_at: number; username: string | null }>;
-  return { mobs, sent };
+      paddocks: g.paddocks, changes, last_sent: s?.sent_at ?? null,
+    });
+  }
+  const list = [...groups.values()];
+  for (const g of list) g.mobs.sort((a, b) => b.head - a.head);
+  list.sort((a, b) => a.owner.localeCompare(b.owner) || a.paddocks.join().localeCompare(b.paddocks.join()));
+  // One line per update sent: the mobs marked in one go share the moment.
+  const sent = db.prepare(`
+    SELECT r.sent_at, r.owner, group_concat(m.name, ' + ') AS mobs, r.username
+    FROM owner_reports r JOIN mobs m ON m.id = r.mob_id
+    GROUP BY r.sent_at, r.owner ORDER BY r.sent_at DESC LIMIT 30`).all() as Array<{ sent_at: number; owner: string; mobs: string; username: string | null }>;
+  return { groups: list, sent };
 }
 
 function shiftDays(d: string, n: number): string {
@@ -93,14 +111,27 @@ function shiftDays(d: string, n: number): string {
   return t.toISOString().slice(0, 10);
 }
 
+type Move = { date: string; from: string[]; to: string[] };
+
+export interface ReportMob {
+  mob_id: number; mob: string; head: number;
+  /** The newest mob record this update covers, for this mob. */
+  last_event: number;
+  last_sent: number | null;
+  changes: Change[];
+  move: Move | null;
+  weights: { date: string; kg: number; adg: number | null; optiweigh: boolean } | null;
+}
+
 export interface OwnerReport {
   made_on: string;
-  mob_id: number; mob: string; owner: string; head: number;
-  /** The newest mob record this report covers. */
-  last_event: number;
-  changes: Change[];
+  owner: string;
+  mobs: ReportMob[];
+  head: number;
+  /** The move they all made together (the same day, from and to), if they did. */
+  move: Move | null;
+  /** When the oldest of their last updates went, or null if any of them has never had one. */
   last_sent: number | null;
-  move: { date: string; from: string[]; to: string[] } | null;
   paddock: {
     names: string[]; area_ha: number;
     rest_days: number | null; rested_since: string | null;
@@ -110,32 +141,51 @@ export interface OwnerReport {
     residual: number | null;
   } | null;
   rain: { last30: number; median30: number | null; years: number } | null;
-  weights: { date: string; kg: number; adg: number | null; optiweigh: boolean } | null;
 }
 
-/** The figures for one agisted mob's update, as of today. */
-export function ownerReport(mobId: number, outlook: Outlook | null): OwnerReport {
+/** The figures for one update: one owner's mobs (normally those sharing a paddock), as of today. */
+export function ownerReport(mobIds: number[], outlook: Outlook | null): OwnerReport {
   const views = mobViews();
-  const v = views.find((x) => x.mob.id === mobId);
-  if (!v || !v.mob.owner) throw new StockError("That isn't an agisted mob on hand");
+  const vs = mobIds.map((id) => views.find((x) => x.mob.id === id));
+  if (!vs.length || vs.some((v) => !v || !v.mob.owner)) throw new StockError("That isn't an agisted mob on hand");
+  const owner = vs[0]!.mob.owner!;
+  if (vs.some((v) => v!.mob.owner !== owner)) throw new StockError("One update covers one owner's cattle");
   const pad = names();
-  const events = mobEvents(mobId);
-  const s = lastSent(mobId);
-  const pending = ownerUpdates().mobs.find((m) => m.mob_id === mobId);
+  const pnames = (ids: number[]) => ids.map((id) => pad.get(id)?.name ?? `#${id}`);
+  const pending = new Map(ownerUpdates().groups.flatMap((g) => g.mobs).map((m) => [m.mob_id, m]));
 
-  // The latest move: the last record that changed where the mob is, and where it was before.
-  let move: OwnerReport["move"] = null;
-  let where: number[] = [];
-  for (const e of events) {
-    if (!e.paddock_ids) continue;
-    const ids = JSON.parse(e.paddock_ids) as number[];
-    if (JSON.stringify(ids) !== JSON.stringify(where) && where.length && (e.kind === "move" || e.kind === "opening")) {
-      move = { date: e.date, from: where.map((id) => pad.get(id)?.name ?? `#${id}`), to: ids.map((id) => pad.get(id)?.name ?? `#${id}`) };
+  const mobs: ReportMob[] = vs.map((v) => {
+    const events = mobEvents(v!.mob.id);
+    // The latest move: the last record that changed where the mob is, and where it was before.
+    let move: Move | null = null;
+    let where: number[] = [];
+    for (const e of events) {
+      if (!e.paddock_ids) continue;
+      const ids = JSON.parse(e.paddock_ids) as number[];
+      if (JSON.stringify(ids) !== JSON.stringify(where) && where.length && (e.kind === "move" || e.kind === "opening")) {
+        move = { date: e.date, from: pnames(where), to: pnames(ids) };
+      }
+      where = ids;
     }
-    where = ids;
-  }
+    const lastWeigh = [...events].reverse().find((e) => e.kind === "weigh" && e.weight_kg);
+    const st = v!.state;
+    return {
+      mob_id: v!.mob.id, mob: v!.mob.name, head: st.head,
+      last_event: events.length ? events[events.length - 1]!.id : 0,
+      last_sent: lastSent(v!.mob.id)?.sent_at ?? null,
+      changes: pending.get(v!.mob.id)?.changes ?? [],
+      move,
+      weights: st.weight_kg !== null && st.last_weighed ? {
+        date: st.last_weighed, kg: Math.round(st.weight_kg), adg: st.adg_kg === null ? null : Math.round(st.adg_kg * 100) / 100,
+        optiweigh: !!lastWeigh && (JSON.parse(lastWeigh.data || "{}") as Record<string, unknown>)["method"] === "optiweigh",
+      } : null,
+    };
+  });
+  const same = (a: Move | null, b: Move | null) => !!a && !!b && a.date === b.date && a.from.join() === b.from.join() && a.to.join() === b.to.join();
+  const move = mobs.every((m) => same(m.move, mobs[0]!.move)) ? mobs[0]!.move : null;
 
-  const ids = v.state.paddock_ids;
+  // Where they are: the first mob's paddocks (a group shares them).
+  const ids = vs[0]!.state.paddock_ids;
   let paddock: OwnerReport["paddock"] = null;
   if (ids.length) {
     const area = ids.reduce((s2, id) => s2 + (pad.get(id)?.area_ha ?? 0), 0);
@@ -144,9 +194,9 @@ export function ownerReport(mobId: number, outlook: Outlook | null): OwnerReport
     const head = here.reduce((s2, x) => s2 + x.state.head, 0);
     const ae = here.every((x) => x.ae_total !== null) ? here.reduce((s2, x) => s2 + (x.ae_total ?? 0), 0) : null;
 
-    // The rest it had before this mob went in: the stretch with no stock that ended on or before the day it arrived.
+    // The rest it had before they went in: the stretch with no stock that ended on or before the first of them arrived.
     const hist = paddockHistories();
-    const since = v.state.in_paddock_since;
+    const since = vs.map((v) => v!.state.in_paddock_since).filter((d): d is string => !!d).sort()[0] ?? null;
     let rest: { from: string; to: string | null; days: number } | null = null;
     for (const id of ids) {
       const r = (hist.get(id)?.rests ?? []).filter((x) => x.to && since && x.to <= since).sort((a, b) => (a.to! < b.to! ? 1 : -1))[0];
@@ -185,7 +235,7 @@ export function ownerReport(mobId: number, outlook: Outlook | null): OwnerReport
     }
 
     paddock = {
-      names: ids.map((id) => pad.get(id)?.name ?? `#${id}`), area_ha: Math.round(area),
+      names: pnames(ids), area_ha: Math.round(area),
       rest_days: rest?.days ?? null, rested_since: rest?.from ?? null,
       head_total: head, head_per_ha: area > 0 ? Math.round((head / area) * 100) / 100 : 0,
       ae_total: ae === null ? null : Math.round(ae), ae_per_ha: ae === null || area <= 0 ? null : Math.round((ae / area) * 100) / 100,
@@ -215,23 +265,19 @@ export function ownerReport(mobId: number, outlook: Outlook | null): OwnerReport
     }
   }
 
-  const lastWeigh = [...events].reverse().find((e) => e.kind === "weigh" && e.weight_kg);
-  const weights = v.state.weight_kg !== null && v.state.last_weighed ? {
-    date: v.state.last_weighed, kg: Math.round(v.state.weight_kg), adg: v.state.adg_kg === null ? null : Math.round(v.state.adg_kg * 100) / 100,
-    optiweigh: !!lastWeigh && (JSON.parse(lastWeigh.data || "{}") as Record<string, unknown>)["method"] === "optiweigh",
-  } : null;
-
+  const sents = mobs.map((m) => m.last_sent);
   return {
-    made_on: today(), mob_id: mobId, mob: v.mob.name, owner: v.mob.owner, head: v.state.head,
-    last_event: events.length ? events[events.length - 1]!.id : 0,
-    changes: pending?.changes ?? [], last_sent: s?.sent_at ?? null,
-    move, paddock, rain, weights,
+    made_on: today(), owner, mobs, head: mobs.reduce((s2, m) => s2 + m.head, 0), move,
+    last_sent: sents.some((x) => x === null) ? null : Math.min(...(sents as number[])),
+    paddock, rain,
   };
 }
 
-/** Records that this mob's update was sent, and what it said. */
+/** Records that this update was sent: a row per mob, each with the newest of its records it covered. */
 export function markSent(report: OwnerReport, username: string | null): number {
-  const r = db.prepare("INSERT INTO owner_reports (mob_id, owner, last_event, report, username, sent_at) VALUES (?, ?, ?, ?, ?, ?)")
-    .run(report.mob_id, report.owner, report.last_event, JSON.stringify(report), username, Date.now());
-  return Number(r.lastInsertRowid);
+  const now = Date.now();
+  const put = db.prepare("INSERT INTO owner_reports (mob_id, owner, last_event, report, username, sent_at) VALUES (?, ?, ?, ?, ?, ?)");
+  const json = JSON.stringify(report);
+  db.transaction(() => { for (const m of report.mobs) put.run(m.mob_id, report.owner, m.last_event, json, username, now); })();
+  return report.mobs.length;
 }
